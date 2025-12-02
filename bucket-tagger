@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# If --fix is passed, fixed detected buckets
+if [[ $1 == "--fix" ]]; then
+  fix="true"
+fi
+export AWS_PAGER="" # disable pager for all cli operations
+
+log() {
+  level=$1
+  text=$2
+  echo "time=$(date -u +"%Y-%m-%dT%H:%M:%SZ") level=$level $text"
+}
+
+# List of all buckets
+aws s3api list-buckets --query "Buckets[].Name" | jq -r '.[]' | sort >buckets-all.txt
+
+# Get info of all the tagged buckets
+aws resourcegroupstaggingapi get-resources --resource-type-filters s3 >buckets-tagged.json
+
+# List of buckets without any tags
+cat buckets-tagged.json | jq -r '.ResourceTagMappingList[].ResourceARN | split(":")[5]' | sort >buckets-tagged.txt
+comm -23 buckets-all.txt buckets-tagged.txt >buckets-untagged.txt
+
+# List of tagged buckets missing the Name tag
+cat buckets-tagged.json | jq -r '.ResourceTagMappingList[] | select(.Tags | any(.Key == "Name") | not) | .ResourceARN | split(":")[5]' | sort >buckets-tagged-without-name.txt
+
+# Concat all the buckets missing the Name tag
+cat buckets-tagged-without-name.txt buckets-untagged.txt | sort | uniq >buckets-missing-name-tag.txt
+
+total=$(cat buckets-all.txt | wc -l)
+missing=$(cat buckets-missing-name-tag.txt | wc -l)
+
+log info "msg=\"$missing out of $total buckets are missing a Name tag\""
+
+cat buckets-missing-name-tag.txt | while read -r bucket; do
+  if [[ "$fix" != "true" ]]; then
+    log info "bucket=$bucket msg=\"missing Name tag\""
+    continue
+  fi
+
+  # Using resourcegroupstaggingapi instead of the s3api because it
+  # appends tags instead of replacing them.
+  output=$(aws resourcegroupstaggingapi tag-resources \
+    --resource-arn-list "arn:aws:s3:::${bucket}" \
+    --tags Name="$bucket")
+  if echo "$output" | jq -e '.FailedResourcesMap | length == 0' >/dev/null; then
+    log info "bucket=$bucket msg=\"added Name tag\""
+  else
+    log error "bucket=$bucket msg=\"tagging failed: $(echo "$output" | jq -c)\""
+  fi
+done
